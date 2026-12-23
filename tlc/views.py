@@ -23,6 +23,7 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -33,7 +34,7 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
 
 import cv2
@@ -43,13 +44,13 @@ from django.conf import settings
 from django.http import FileResponse, HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import render
 from django.views.decorators.csrf import ensure_csrf_cookie
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 from requests.adapters import HTTPAdapter
 from urllib3.exceptions import HTTPError as Urllib3Error
 
 from config import __version__
 
-from . import admission, detection, imagecache, media, results
+from . import admission, detection, imagecache, media, optimise, results
 from .inference import model_identities, models_loaded
 
 logger = logging.getLogger(__name__)
@@ -280,60 +281,6 @@ def _read_body(response: requests.Response, deadline: float) -> bytes | None:
     return b"".join(chunks)
 
 
-def _rotate_image(image: np.ndarray, rotation: int) -> np.ndarray:
-    """Rotate ``image`` clockwise by ``rotation`` degrees (0/90/180/270)."""
-    if rotation == 90:
-        return cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
-    if rotation == 180:
-        return cv2.rotate(image, cv2.ROTATE_180)
-    if rotation == 270:
-        return cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
-    return image
-
-
-MAX_FINE_ROTATION = 45.0
-
-
-def _fine_rotate(image: np.ndarray, degrees: float) -> np.ndarray:
-    """Straighten by ``degrees`` clockwise about the centre, keeping the size.
-
-    Same width and height as the input: the photo's corners fall outside the
-    frame and the uncovered corners are white. The browser draws the same
-    turn about the canvas centre, so a point the user marks keeps its
-    coordinates. ``cv2`` counts angles counter-clockwise, hence the sign, and
-    indexes pixel centres, hence the centre at ``(w - 1) / 2``.
-    """
-    if degrees == 0:
-        return image
-    height, width = image.shape[:2]
-    matrix = cv2.getRotationMatrix2D(((width - 1) / 2, (height - 1) / 2), -degrees, 1.0)
-    return cv2.warpAffine(
-        image,
-        matrix,
-        (width, height),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(255, 255, 255),
-    )
-
-
-def _parse_fine_rotation(raw: Any) -> float:
-    """The fine-tune angle (clockwise degrees, one decimal, within ±45), else 0."""
-    value = _number(raw)
-    if value is None or abs(value) > MAX_FINE_ROTATION:
-        return 0.0
-    return round(value, 1)
-
-
-def _parse_rotation(raw: Any) -> int:
-    """Return a valid clockwise rotation (0/90/180/270), else 0."""
-    try:
-        rotation = int(raw) % 360
-    except TypeError, ValueError:
-        return 0
-    return rotation if rotation in (0, 90, 180, 270) else 0
-
-
 @dataclass(frozen=True)
 class _ImageSource:
     """A request's image, checked from its header only (nothing decoded yet)."""
@@ -344,7 +291,7 @@ class _ImageSource:
     raw: bytes | None = None  # sent inline (local image, fallback path)
     path: str | None = None  # stored in MEDIA_ROOT
 
-    def job_bytes(self, kind: str, fine_rotation: bool = False) -> int:
+    def job_bytes(self, kind: str) -> int:
         """Memory a ``kind`` of job ("lines", "spots", "render") needs on it;
         inline bytes are held while decoding."""
         return admission.job_bytes(
@@ -352,7 +299,6 @@ class _ImageSource:
             self.height,
             kind=kind,
             cached=self.path is not None and imagecache.contains(self.path),
-            fine_rotation=fine_rotation,
             load_models=not models_loaded(),
             extra=2 * len(self.raw) if self.raw is not None else 0,
         )
@@ -370,7 +316,7 @@ class _ImageSource:
 
 
 def _inspect_image(raw: bytes | str, unreadable: str) -> tuple[str, int, int] | JsonResponse:
-    """Format and size from an image's header, without decoding its pixels.
+    """Format and upright size from an image's header, without decoding its pixels.
 
     Refuses files over ``MAX_IMAGE_BYTES`` and images over ``MAX_IMAGE_PIXELS``
     before any memory is spent on them.
@@ -386,6 +332,12 @@ def _inspect_image(raw: bytes | str, unreadable: str) -> tuple[str, int, int] | 
         with Image.open(io.BytesIO(raw) if isinstance(raw, bytes) else raw) as pil_image:
             image_format = pil_image.format or ""
             width, height = pil_image.size
+            # The size as decoded: _decode_image_bytes turns the image upright,
+            # which swaps the sides for EXIF orientations 5-8. A PNG without an
+            # "exif" entry is left alone: Pillow would decode it to look for one.
+            if image_format != "PNG" or "exif" in pil_image.info:
+                if pil_image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8):
+                    width, height = height, width
             pil_image.verify()
     except Image.DecompressionBombError:
         return JsonResponse({"error": "Image is too large to process."}, status=400)
@@ -437,21 +389,15 @@ def _open_image_source(
     return _ImageSource(os.path.basename(image_src), info[1], info[2], path=image_path), None
 
 
-def _load_image(source: _ImageSource, rotation: int, fine: float) -> np.ndarray | None:
-    """Decode (or take from the cache) and rotate a checked image.
+def _load_image(source: _ImageSource) -> np.ndarray | None:
+    """Decode (or take from the cache) a checked image.
 
-    ``rotation`` is the preset (0/90/180/270, exact); ``fine`` the deskew
-    angle on top. The result may be read-only (a cached image); copy it
-    before drawing.
+    The result may be read-only (a cached image); copy it before drawing.
     """
     if source.raw is not None:
-        image = _decode_image_bytes(source.raw)
-    else:
-        assert source.path is not None
-        image = imagecache.load(source.path, _decode_image_bytes)
-    if image is None:
-        return None
-    return _fine_rotate(_rotate_image(image, rotation), fine)
+        return _decode_image_bytes(source.raw)
+    assert source.path is not None
+    return imagecache.load(source.path, _decode_image_bytes)
 
 
 def _busy() -> JsonResponse:
@@ -476,14 +422,13 @@ def _run_image_job(
     if error is not None:
         return error
     assert source is not None
-    fine = _parse_fine_rotation(data.get("fineRotation"))
 
     def needed() -> int:  # re-estimated while waiting: the image may get cached
-        return source.job_bytes(kind, fine_rotation=bool(fine))
+        return source.job_bytes(kind)
 
     try:
         with admission.admit(needed, release=lambda: imagecache.release(keep=source.path)):
-            image = _load_image(source, _parse_rotation(data.get("rotation")), fine)
+            image = _load_image(source)
             if image is None:
                 message = (
                     "Could not decode the uploaded image."
@@ -560,11 +505,41 @@ def _number(raw: Any) -> float | None:
     return value if np.isfinite(value) else None
 
 
-def _parse_markers(lines: list[Any]) -> list[dict[str, Any]] | None:
-    """Validated H/V label lines, or ``None`` if a position is not a number.
+class _BadMarker(ValueError):
+    """A marker line that cannot be used; the message is the 400 error."""
 
-    Each becomes ``{"type", "x"|"y", "text", "kind"}``: ``text`` is the free
-    label and ``kind`` the type chosen from the popup's list.
+
+def _marker_label(line: dict[str, Any]) -> str:
+    """The single label of a line: ``label``, else (older requests) ``text``,
+    else the old type, ``kind``."""
+    for key in ("label", "text", "kind"):
+        text = results.clean_label(line.get(key))
+        if text:
+            return text
+    return ""
+
+
+def _label_offset(raw: Any) -> tuple[float, float]:
+    """``{dx, dy}`` (working-image px) as a pair; absent means no offset."""
+    if raw is None:
+        return (0.0, 0.0)
+    if not isinstance(raw, dict):
+        raise _BadMarker("labelOffset must be an object with dx and dy.")
+    dx, dy = _number(raw.get("dx")), _number(raw.get("dy"))
+    if dx is None or dy is None:
+        raise _BadMarker("labelOffset dx and dy must be numbers.")
+    limit = 1e6  # far beyond any image; drawing keeps the label on the image
+    return (max(-limit, min(limit, dx)), max(-limit, min(limit, dy)))
+
+
+def _parse_markers(lines: list[Any]) -> list[dict[str, Any]]:
+    """Validated H/V label lines.
+
+    Each becomes ``{"type", "x"|"y", "label", "label_offset", "label_hidden"}``:
+    one label per line, moved by ``labelOffset`` (``{dx, dy}``, image px) and
+    not drawn when ``labelHidden`` is true (the line and its label still count
+    in the table and CSV). Raises :class:`_BadMarker` for a position or
+    label setting of the wrong type.
     """
     markers = []
     for line in lines:
@@ -573,13 +548,19 @@ def _parse_markers(lines: list[Any]) -> list[dict[str, Any]] | None:
         axis = "y" if line["type"] == "horizontal" else "x"
         position = _number(line.get(axis))
         if position is None:
-            return None
+            raise _BadMarker("Line and spot positions must be numbers.")
+        hidden = line.get("labelHidden", False)
+        if hidden is None:
+            hidden = False
+        if not isinstance(hidden, bool):
+            raise _BadMarker("labelHidden must be true or false.")
         markers.append(
             {
                 "type": line["type"],
                 axis: position,
-                "text": results.clean_label(line.get("text")),
-                "kind": results.clean_label(line.get("kind")),
+                "label": _marker_label(line),
+                "label_offset": _label_offset(line.get("labelOffset")),
+                "label_hidden": hidden,
             }
         )
     return markers
@@ -619,15 +600,35 @@ def calculate_rf(request: HttpRequest) -> JsonResponse:
 
     Expects a JSON body containing ``lines`` (with ``min`` and ``max``
     reference lines plus optional ``vertical``/``horizontal`` label lines),
-    ``spots``, and either ``imageSrc`` (a media file name, for ELN images) or
-    ``imageData`` (a base64 data URL, for local uploads).
+    ``spots`` (each ``{x, y}``, optionally ``auto``/``moved`` and the detected
+    box ``w``/``h``), and either ``imageSrc`` (a media file name, for ELN
+    images) or ``imageData`` (a base64 data URL, for local uploads).
+
+    Optional: ``render`` (``false`` answers with only ``rf_values`` and
+    ``details``, drawing and writing nothing and never decoding the image;
+    the image reference is still checked), ``optimisation`` (what the
+    optimise step did), ``plate`` (``{mobilePhase, stationaryPhase,
+    visualisation}``) and ``markers`` (``{radius, circles, dots, numbers}``): all
+    are recorded in the CSV, and ``markers`` styles the drawn spots.
+
+    The Min and Max lines may carry ``estimated`` (a boolean, absent is
+    false): the line is a guess by Suggest Lines that has not been moved. The
+    CSV records it.
+
+    Each H/V line carries one ``label`` (older requests: ``text`` or ``kind``),
+    optionally ``labelOffset`` (``{dx, dy}``, image px) and ``labelHidden``.
+
+    Rows are ``{n, x, y, rf, lane, compound, source}``: numbered by lane label
+    (natural order, spots in no lane last), highest Rf first within a lane,
+    continuously across lanes.
 
     Args:
         request: The HTTP request carrying the JSON annotation payload.
 
     Returns:
-        A JSON response with ``rf_values``, ``annotated_image_url``, and
-        ``csv_url``, or an ``error`` message with an appropriate status code.
+        A JSON response with ``rf_values`` and ``details``, plus
+        ``annotated_image_url`` and ``csv_url`` when rendered, or an
+        ``error`` message with an appropriate status code.
     """
     if request.method != "POST":
         return JsonResponse({"error": "Invalid request"}, status=405)
@@ -677,47 +678,202 @@ def calculate_rf(request: HttpRequest) -> JsonResponse:
             status=400,
         )
 
-    markers = _parse_markers(lines)
-    if markers is None:
-        return JsonResponse({"error": "Line and spot positions must be numbers."}, status=400)
+    # Whether each reference line is still an estimate (Suggest Lines); it is
+    # recorded in the CSV.
+    flags = [line.get("estimated", False) for line in (min_line, max_line)]
+    if not all(isinstance(flag, bool) for flag in flags):
+        return JsonResponse({"error": "estimated must be true or false."}, status=400)
+
+    try:
+        markers = _parse_markers(lines)
+    except _BadMarker as bad_marker:
+        return JsonResponse({"error": str(bad_marker)}, status=400)
+
+    extras = _parse_extras(data)
+    if isinstance(extras, JsonResponse):
+        return extras
+    extras["estimated"] = {"min": flags[0], "max": flags[1]}
 
     retained = []
     for (x, y), spot in zip(points, spots, strict=True):
         assert x is not None and y is not None  # checked above
         rf_value = rf_from_positions(y_baseline=min_y, y_front=max_y, y_spot=y)
         if rf_value is not None:  # else below the baseline or above the front (SI 7.6)
-            retained.append((x, y, rf_value, results.spot_source(spot)))
-    rf_values = results.build_rows(retained, markers)
+            retained.append((x, y, rf_value, results.spot_source(spot), _box(spot)))
+
+    if data.get("render") is False:
+        # Rows need only coordinates and the image's size: no decode.
+        source, error = _open_image_source(data)
+        if error is not None:
+            return error
+        assert source is not None
+        rows = results.build_rows(retained, markers, (source.width, source.height))
+        return JsonResponse(
+            {"rf_values": _public(rows), "details": _details(rows, extras["plate"])}
+        )
 
     def render(image: np.ndarray, source: _ImageSource) -> JsonResponse:
-        return _render_results(image, source, data, rf_values, min_y, max_y, markers)
+        rows = results.build_rows(retained, markers, (image.shape[1], image.shape[0]))
+        return _render_results(image, source, data, rows, min_y, max_y, markers, extras)
 
     return _run_image_job(data, render, "render")
 
 
-def _rotation_text(data: dict[str, Any]) -> str:
-    preset = _parse_rotation(data.get("rotation"))
-    fine = _parse_fine_rotation(data.get("fineRotation"))
-    if not fine:
-        return f"{preset} degrees clockwise"
-    return f"{preset} {'+' if fine > 0 else '-'} {abs(fine)} degrees clockwise"
+def _box(spot: dict[str, Any]) -> tuple[float, float] | None:
+    """The detected box's ``(width, height)`` if the spot carries one."""
+    w, h = _number(spot.get("w")), _number(spot.get("h"))
+    return (w, h) if w and h and w > 0 and h > 0 else None
 
 
-def _provenance(source: _ImageSource, data: dict[str, Any]) -> list[tuple[str, str]]:
-    """How a result was made, for the CSV (SI 10.3 / 11.4)."""
-    region = _parse_region(data.get("plateRegion"))
+def _public(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rows as sent to the browser: without the drawing-only ``box``."""
+    return [{k: v for k, v in row.items() if k != "box"} for row in rows]
+
+
+def _details(rows: list[dict[str, Any]], plate: dict[str, str]) -> str:
+    return results.details_sentence(rows, plate["mobilePhase"], plate["visualisation"])
+
+
+MAX_MARKER_RADIUS = 5000.0
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _parse_optimisation(raw: Any) -> dict[str, Any] | None | Literal[False]:
+    """The optimise step's record, ``None`` if absent, ``False`` if malformed."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return False
+    out: dict[str, Any] = {}
+    for key in ("skip", "perspective"):
+        if key in raw:
+            if not isinstance(raw[key], bool):
+                return False
+            out[key] = raw[key]
+    if "margin" in raw:
+        margin = _number(raw["margin"])
+        if margin is None or not 0 <= margin <= 0.15:
+            return False
+        out["margin"] = margin
+    if "corners" in raw:
+        corners = raw["corners"]
+        if not (
+            isinstance(corners, list)
+            and len(corners) == 4
+            and all(
+                isinstance(c, list) and len(c) == 2 and all(_number(v) is not None for v in c)
+                for c in corners
+            )
+        ):
+            return False
+        out["corners"] = [[float(v) for v in c] for c in corners]
+    if "originalSha256" in raw:
+        digest = raw["originalSha256"]
+        if not (isinstance(digest, str) and _SHA256.fullmatch(digest.lower())):
+            return False
+        out["originalSha256"] = digest.lower()
+    if "originalName" in raw:
+        if not isinstance(raw["originalName"], str):
+            return False
+        out["originalName"] = results.clean_label(raw["originalName"])
+    return out
+
+
+def _parse_extras(data: dict[str, Any]) -> dict[str, Any] | JsonResponse:
+    """Validate ``optimisation``, ``plate`` and ``markers``.
+
+    Returns ``{"optimisation", "plate", "marks"}``: ``plate`` always has
+    ``mobilePhase``, ``stationaryPhase`` and ``visualisation`` (cleaned, ""
+    when not given; the older top-level ``mobilePhase``/``stationaryPhase``
+    are the fallback); ``marks`` is ``{radius, circles, dots, numbers}``.
+    """
+
+    def bad(what: str) -> JsonResponse:
+        return JsonResponse({"error": f'Invalid "{what}" data in request'}, status=400)
+
+    optimisation = _parse_optimisation(data.get("optimisation"))
+    if optimisation is False:
+        return bad("optimisation")
+
+    plate_raw = data.get("plate")
+    if plate_raw is None:
+        plate_raw = {}
+    if not isinstance(plate_raw, dict):
+        return bad("plate")
+    plate = {}
+    for key in ("mobilePhase", "stationaryPhase", "visualisation"):
+        value = plate_raw.get(key, data.get(key) if key != "visualisation" else None)
+        if value is not None and not isinstance(value, str):
+            return bad("plate")
+        plate[key] = results.clean_label(value)
+
+    marks_raw = data.get("markers")
+    if marks_raw is None:
+        marks_raw = {}
+    if not isinstance(marks_raw, dict):
+        return bad("markers")
+    radius = marks_raw.get("radius")
+    if radius is not None:
+        radius = _number(radius)
+        if radius is None or not 0 < radius <= MAX_MARKER_RADIUS:
+            return bad("markers")
+    marks: dict[str, Any] = {"radius": radius}  # None: automatic
+    for key in ("circles", "dots", "numbers"):
+        value = marks_raw.get(key, True)
+        if not isinstance(value, bool):
+            return bad("markers")
+        marks[key] = value
+    return {"optimisation": optimisation, "plate": plate, "marks": marks}
+
+
+def _optimisation_text(optimisation: dict[str, Any] | None) -> str:
+    if optimisation is None or optimisation.get("skip"):
+        return "none"
+    parts = ["perspective " + ("on" if optimisation.get("perspective") else "off")]
+    if "margin" in optimisation:
+        parts.append(f"margin {optimisation['margin']:g}")
+    if "corners" in optimisation:
+        parts.append(
+            "corners " + " ".join(f"({x:.1f},{y:.1f})" for x, y in optimisation["corners"])
+        )
+    return ", ".join(parts)
+
+
+def _metadata(
+    source: _ImageSource, data: dict[str, Any], extras: dict[str, Any]
+) -> list[tuple[str, str]]:
+    """How a result was made, for the CSV's "#" lines (SI 10.3 / 11.4)."""
+    plate, optimisation, marks = extras["plate"], extras["optimisation"], extras["marks"]
+    estimated = extras["estimated"]
+    min_state, max_state = ("estimated" if estimated[k] else "as set" for k in ("min", "max"))
+    working_name = results.clean_label(data.get("imageName")) or source.base_name
+    original = optimisation or {}
+    radius = marks["radius"]
     rows = [
+        ("mobile phase", plate["mobilePhase"] or "not given"),
+        ("stationary phase", plate["stationaryPhase"] or "not given"),
+        ("visualisation", plate["visualisation"] or "not given"),
         ("app", f"TLC RF Calculator {__version__}"),
-        ("image", results.clean_label(data.get("imageName")) or source.base_name),
-        ("image sha256", source.sha256()),
-        ("rotation", _rotation_text(data)),
-        ("plate area", "x={}, y={}, width={}, height={}".format(*region) if region else "none"),
-        ("mobile phase", results.clean_label(data.get("mobilePhase")) or "not given"),
-        ("stationary phase", results.clean_label(data.get("stationaryPhase")) or "not given"),
+        ("original image", original.get("originalName") or working_name),
+        ("original image sha256", original.get("originalSha256") or source.sha256()),
+        ("working image", working_name),
+        ("working image sha256", source.sha256()),
+        (
+            "reference lines",
+            f"Min (baseline) {min_state}, Max (solvent front) {max_state}",
+        ),
+        ("optimisation", _optimisation_text(optimisation)),
+        (
+            "spot markers",
+            f"circles {'on' if marks['circles'] else 'off'}, "
+            f"dots {'on' if marks['dots'] else 'off'}, "
+            f"numbers {'on' if marks['numbers'] else 'off'}, "
+            f"radius {f'{radius:g} px' if radius else 'auto'}",
+        ),
     ]
     for model in model_identities():
         rows.append((model["name"], f"{model['file']} sha256 {model['sha256']}"))
-    rows.append(("calculated", datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")))
+    rows.append(("date (UTC)", datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")))
     return rows
 
 
@@ -729,6 +885,7 @@ def _render_results(
     min_y: float,
     max_y: float,
     markers: list[dict[str, Any]],
+    extras: dict[str, Any],
 ) -> JsonResponse:
     """Draw the annotated image, write it and the CSV, and answer the request."""
     if not image.flags.writeable:  # a cached image is shared: draw on a copy
@@ -741,6 +898,7 @@ def _render_results(
         markers=markers,
         text_scale=_parse_text_scale(data.get("textScale")),
         full_labels=data.get("labelMode") == "full",
+        spot_marks=extras["marks"],
     )
 
     # Named by a random token alone: unique, so concurrent requests never
@@ -750,17 +908,25 @@ def _render_results(
     annotated_name = f"annotated_{token}.png"
     csv_name = f"rf_values_{token}.csv"
 
-    mobile_phase = results.clean_label(data.get("mobilePhase"))
+    plate = extras["plate"]
     media.write(annotated_name, cv2.imencode(".png", image)[1].tobytes())
-    media.write(csv_name, results.csv_text(rf_values, _provenance(source, data), mobile_phase))
+    media.write(
+        csv_name,
+        results.csv_text(
+            rf_values,
+            _metadata(source, data, extras),
+            plate["mobilePhase"],
+            plate["visualisation"],
+        ),
+    )
 
     return JsonResponse(
         {
-            "rf_values": rf_values,
+            "rf_values": _public(rf_values),
             "annotated_image_url": settings.MEDIA_URL + annotated_name,
             "csv_url": settings.MEDIA_URL + csv_name,
-            # The CSV's Details sentence, for "Copy Rf summary".
-            "details": results.details_sentence(rf_values, mobile_phase),
+            # The CSV's summary sentence, for "Copy Rf summary".
+            "details": _details(rf_values, plate),
         }
     )
 
@@ -1041,6 +1207,75 @@ def upload_image_file(request: HttpRequest) -> JsonResponse:
     file_name = f"{uuid.uuid4().hex}{extension}"
     media.write(file_name, raw)
     return JsonResponse({"imagePath": file_name})
+
+
+def optimise_image(request: HttpRequest) -> JsonResponse:
+    """Make the working image: the photo, or the plate cut out of it.
+
+    Expects the image reference of the other endpoints (``imageSrc``, or
+    ``isLocalImage`` with ``imageData``), ``imageName``, ``skip`` and, unless
+    skipping, ``corners`` (four [x, y] in photo px after EXIF orientation, top
+    left, top right, bottom right, bottom left), ``perspective`` and ``margin``
+    (0 to 0.15, reduced where the photo ends). The result is stored as a PNG;
+    its name is the image every later request refers to.
+
+    Returns:
+        ``{"imagePath", "width", "height", "optimisation": {skip, corners,
+        perspective, margin, originalSha256, originalName}}``, or an ``error``.
+    """
+    data, error = _parse_detection_request(request)
+    if error is not None:
+        return error
+    # Strict types: a string like "false" must not silently count as true.
+    for flag in ("skip", "perspective"):
+        if flag in data and not isinstance(data[flag], bool):
+            return JsonResponse({"error": f'"{flag}" must be true or false.'}, status=400)
+    skip = data.get("skip", False)
+    perspective = data.get("perspective", True)
+    requested_margin = _number(data.get("margin"))
+    if data.get("margin") is not None and requested_margin is None:
+        return JsonResponse({"error": '"margin" must be a number.'}, status=400)
+
+    def make(image: np.ndarray, source: _ImageSource) -> JsonResponse:
+        height, width = image.shape[:2]
+        if skip:
+            corners = np.array([[0, 0], [width, 0], [width, height], [0, height]], np.float32)
+            applied, working = 0.0, image
+        else:
+            try:
+                corners = optimise.parse_corners(data.get("corners"), width, height)
+            except optimise.OptimiseError as exc:
+                return JsonResponse({"error": str(exc)}, status=400)
+            # The image is made from exactly the recorded (rounded) values, so an
+            # annotation file's record makes the same image again.
+            corners = np.round(corners.astype(np.float64), 2).astype(np.float32)
+            _, applied = optimise.expand(corners, width, height, requested_margin or 0.0)
+            applied = math.floor(applied * 1e4 + 1e-6) / 1e4
+            expanded, _ = optimise.expand(corners, width, height, applied)
+            working = optimise.optimise(image, expanded, perspective)
+        ok, encoded = cv2.imencode(".png", working)
+        if not ok:
+            return JsonResponse({"error": "Could not store the working image."}, status=500)
+        file_name = f"{uuid.uuid4().hex}.png"
+        media.write(file_name, encoded.tobytes())
+        return JsonResponse(
+            {
+                "imagePath": file_name,
+                "width": int(working.shape[1]),
+                "height": int(working.shape[0]),
+                "optimisation": {
+                    "skip": skip,
+                    "corners": [[round(float(x), 2), round(float(y), 2)] for x, y in corners],
+                    # On skip nothing is warped: the photo's own frame, no straightening.
+                    "perspective": False if skip else perspective,
+                    "margin": applied,
+                    "originalSha256": source.sha256(),
+                    "originalName": results.clean_label(data.get("imageName")) or source.base_name,
+                },
+            }
+        )
+
+    return _run_image_job(data, make, "render")
 
 
 def serve_image(request: HttpRequest) -> HttpResponse:

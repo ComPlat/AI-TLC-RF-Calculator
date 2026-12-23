@@ -1,6 +1,5 @@
 /*
- * Canvas pointer interaction: dragging spots and lines, drawing the plate
- * region box, and deleting a spot. Uses Pointer Events so mouse, touch, and pen
+ * Canvas pointer interaction: dragging spots and lines, and deleting a spot. Uses Pointer Events so mouse, touch, and pen
  * all work through one code path; the canvas sets `touch-action: none` so touch
  * drags aren't stolen by the browser's scroll/zoom gestures.
  */
@@ -9,9 +8,10 @@
 
 import { state } from "./state.js";
 import { notify } from "./ui-kit.js";
-import { clamp, pointInRegion } from "./geometry.js";
-import { commitChange, pointerCanvas, redrawCanvas } from "./canvas.js";
-import { deleteSpot, isHorizontalLine, setActiveButton } from "./annotations.js";
+import { clamp } from "./geometry.js";
+import { commitChange, labelAt, pointerCanvas, redrawCanvas, viewMetrics } from "./canvas.js";
+import { deleteSpot, editLine, isHorizontalLine } from "./annotations.js";
+import { labelOffset } from "./labels.js";
 
 // Tap/drag tracking (module-local; not shared state).
 let downX = 0;
@@ -19,8 +19,10 @@ let downY = 0;
 let downActive = false; // a pointer is currently pressed
 let downMoved = false; // it has moved far enough to count as a drag
 let lastTap = null; // {t, x, y} of the previous touch tap (for double-tap delete)
-const TAP_MOVE_PX = 8; // movement below this is a tap, not a drag
+const TAP_MOVE_PX = 8; // touch: movement below this is a tap, not a drag
+const MOUSE_TAP_MOVE_PX = 4; // the same for a mouse
 const DOUBLE_TAP_MS = 300;
+let downThreshold = TAP_MOVE_PX; // the threshold of the pointer that is pressed
 
 function captureCanvas(e) {
     try {
@@ -55,24 +57,6 @@ function deleteSpotAt(px, py) {
     return false;
 }
 
-// When a plate area is drawn/redrawn, keep annotations consistent with it:
-// reference/label lines are clamped to the new bounds (a line is still valid at
-// the edge), but spots outside are deleted (a spot is a specific location — it
-// can't be meaningfully moved to the edge).
-function confineAnnotationsToRegion(r) {
-    state.lines.forEach((line) => {
-        if (isHorizontalLine(line)) line.y = clamp(line.y, r.y, r.y + r.height);
-        else line.x = clamp(line.x, r.x, r.x + r.width);
-    });
-    const before = state.spots.length;
-    state.spots = state.spots.filter((s) => pointInRegion(s.x, s.y, r));
-    const removed = before - state.spots.length;
-    if (removed > 0) {
-        notify(`Removed ${removed} spot(s) outside the plate area.`, "info");
-    }
-    // The caller commits the region change through commitChange().
-}
-
 export function handlePointerDown(e) {
     if (e.target.classList.contains("delete-icon")) return;
     const p = pointerCanvas(e);
@@ -80,100 +64,125 @@ export function handlePointerDown(e) {
     downY = p.y;
     downActive = true;
     downMoved = false;
+    downThreshold = e.pointerType === "mouse" ? MOUSE_TAP_MOVE_PX : TAP_MOVE_PX;
 
     // While a line tool is armed, the click places the new line. Starting a
     // drag here as well used to nudge any line under the pointer and swallow
     // the next click (the post-drag guard).
     if (state.placingLine) return;
 
-    if (state.selectingRegion) {
-        state.draggingRegion = true;
-        state.regionStart = { x: p.x, y: p.y };
-        state.regionCurrent = { x: p.x, y: p.y };
+    const hit = dragTargetAt(e, p);
+    if (hit && hit.kind === "spot") {
+        state.draggingSpot = hit.spot;
+        state.isDragging = true;
+        state.dragOffsetX = hit.dx;
+        state.dragOffsetY = hit.dy;
+        setCursor("grabbing");
         captureCanvas(e);
         return;
     }
-    const x = p.x;
-    const y = p.y;
-
-    for (const spot of state.spots) {
-        const dx = x - spot.x / window.scaleFactor;
-        const dy = y - spot.y / window.scaleFactor;
-        if (Math.sqrt(dx * dx + dy * dy) < 12) {
-            state.draggingSpot = spot;
-            state.isDragging = true;
-            state.dragOffsetX = dx;
-            state.dragOffsetY = dy;
-            state.canvas.style.cursor = "grabbing";
-            captureCanvas(e);
-            return;
-        }
+    // A label is dragged on its own: the line stays, and no spot is placed.
+    if (hit && hit.kind === "label") {
+        const line = hit.box.line;
+        state.selectedLabel = line.id;
+        state.draggingLabel = { line, start: labelOffset(line), px: e.clientX, py: e.clientY, box: hit.box };
+        state.isDragging = true;
+        setCursor("grabbing");
+        captureCanvas(e);
+        redrawCanvas();
+        return;
     }
+    if (state.selectedLabel !== null) {
+        state.selectedLabel = null;
+        redrawCanvas();
+    }
+    if (hit && hit.kind === "line") {
+        state.draggingLine = hit.line;
+        state.lineStart = hit.horizontal ? hit.line.y : hit.line.x;
+        state.isDragging = true;
+        if (hit.horizontal) state.lineDragOffsetY = hit.offset;
+        else state.lineDragOffsetX = hit.offset;
+        setCursor("grabbing");
+        captureCanvas(e);
+    }
+}
+
+// What a press at this point would start dragging: a spot, a label or a line,
+// in that order (or null). The press and the hover cursor both ask this, so they
+// can never disagree.
+function dragTargetAt(e, p) {
+    for (const spot of state.spots) {
+        const dx = p.x - spot.x / window.scaleFactor;
+        const dy = p.y - spot.y / window.scaleFactor;
+        if (Math.sqrt(dx * dx + dy * dy) < 12) return { kind: "spot", spot, dx, dy };
+    }
+    const label = labelAt(e);
+    if (label) return { kind: "label", box: label.box };
     for (const line of state.lines) {
         if (isHorizontalLine(line)) {
-            if (Math.abs(y - line.y / window.scaleFactor) < 6) {
-                state.draggingLine = line;
-                state.isDragging = true;
-                state.lineDragOffsetY = y - line.y / window.scaleFactor;
-                state.canvas.style.cursor = "ns-resize";
-                captureCanvas(e);
-                return;
-            }
-        } else if (Math.abs(x - line.x / window.scaleFactor) < 6) {
-            state.draggingLine = line;
-            state.isDragging = true;
-            state.lineDragOffsetX = x - line.x / window.scaleFactor;
-            state.canvas.style.cursor = "ew-resize";
-            captureCanvas(e);
-            return;
+            const offset = p.y - line.y / window.scaleFactor;
+            if (Math.abs(offset) < 6) return { kind: "line", line, horizontal: true, offset };
+        } else {
+            const offset = p.x - line.x / window.scaleFactor;
+            if (Math.abs(offset) < 6) return { kind: "line", line, horizontal: false, offset };
         }
     }
+    return null;
+}
+
+// The canvas cursor: "grab"/"grabbing" over or while dragging something, else
+// the mode's own (crosshair while a line tool is armed). Written only on change.
+function setCursor(kind) {
+    const cursor = kind || (state.placingLine ? "crosshair" : "default");
+    if (state.canvas.style.cursor !== cursor) state.canvas.style.cursor = cursor;
 }
 
 export function handlePointerMove(e) {
     const p = pointerCanvas(e);
-    if (downActive && (Math.abs(p.x - downX) > TAP_MOVE_PX || Math.abs(p.y - downY) > TAP_MOVE_PX)) {
+    if (downActive && (Math.abs(p.x - downX) > downThreshold || Math.abs(p.y - downY) > downThreshold)) {
         downMoved = true;
-    }
-    if (state.draggingRegion) {
-        state.regionCurrent = { x: p.x, y: p.y };
-        redrawCanvas();
-        return;
     }
     if (!state.isDragging) {
         // Hover feedback only makes sense for a mouse (touch/pen have no hover).
         if (e.pointerType !== "mouse") return;
-        let over = false;
-        for (const spot of state.spots) {
-            const dx = p.x - spot.x / window.scaleFactor;
-            const dy = p.y - spot.y / window.scaleFactor;
-            if (Math.sqrt(dx * dx + dy * dy) < 12) { over = true; break; }
-        }
-        state.canvas.style.cursor = over ? "pointer" : "default";
+        // While a line tool is armed a press places a line, so nothing is draggable.
+        setCursor(!state.placingLine && dragTargetAt(e, p) ? "grab" : "");
         return;
     }
-    const r = state.plateRegion; // when set, dragging is confined to the plate
-    if (state.draggingSpot) {
-        let nx = (p.x - state.dragOffsetX) * window.scaleFactor;
-        let ny = (p.y - state.dragOffsetY) * window.scaleFactor;
-        if (r) {
-            nx = clamp(nx, r.x, r.x + r.width);
-            ny = clamp(ny, r.y, r.y + r.height);
-        }
-        state.draggingSpot.x = nx;
-        state.draggingSpot.y = ny;
+    // Marks stay on the image: the pointer may leave it during a drag.
+    const maxX = state.image.naturalWidth;
+    const maxY = state.image.naturalHeight;
+    if (state.draggingLabel) {
+        moveLabel(e);
+    } else if (state.draggingSpot) {
+        state.draggingSpot.x = clamp((p.x - state.dragOffsetX) * window.scaleFactor, 0, maxX);
+        state.draggingSpot.y = clamp((p.y - state.dragOffsetY) * window.scaleFactor, 0, maxY);
     } else if (state.draggingLine) {
         if (isHorizontalLine(state.draggingLine)) {
-            let ny = (p.y - state.lineDragOffsetY) * window.scaleFactor;
-            if (r) ny = clamp(ny, r.y, r.y + r.height);
-            state.draggingLine.y = ny;
+            state.draggingLine.y = clamp((p.y - state.lineDragOffsetY) * window.scaleFactor, 0, maxY);
         } else {
-            let nx = (p.x - state.lineDragOffsetX) * window.scaleFactor;
-            if (r) nx = clamp(nx, r.x, r.x + r.width);
-            state.draggingLine.x = nx;
+            state.draggingLine.x = clamp((p.x - state.lineDragOffsetX) * window.scaleFactor, 0, maxX);
         }
     }
     redrawCanvas();
+}
+
+// Drag a label: its offset (image px) follows the pointer, and the label's
+// text stays on the image.
+function moveLabel(e) {
+    const drag = state.draggingLabel;
+    const rect = state.canvas.getBoundingClientRect();
+    const kx = state.canvas.clientWidth / state.image.naturalWidth;
+    const ky = state.canvas.clientHeight / state.image.naturalHeight;
+    let ddx = e.clientX - drag.px;
+    let ddy = e.clientY - drag.py;
+    // Keep the label's box over the image (screen px, relative to the canvas).
+    const m = viewMetrics();
+    const left = drag.box.x - m.left + ddx;
+    const top = drag.box.y - m.top + ddy;
+    ddx += clamp(left, 0, Math.max(0, rect.width - drag.box.w)) - left;
+    ddy += clamp(top, 0, Math.max(0, rect.height - drag.box.h)) - top;
+    drag.line.labelOffset = { dx: drag.start.dx + ddx / kx, dy: drag.start.dy + ddy / ky };
 }
 
 export function handlePointerUp(e) {
@@ -182,46 +191,28 @@ export function handlePointerUp(e) {
     const wasDrag = downMoved;
     downActive = false;
 
-    if (state.draggingRegion) {
-        state.draggingRegion = false;
-        state.selectingRegion = false;
-        setActiveButton(null);
-        const sf = window.scaleFactor || 1;
-        const x0 = Math.min(state.regionStart.x, state.regionCurrent.x);
-        const y0 = Math.min(state.regionStart.y, state.regionCurrent.y);
-        const w = Math.abs(state.regionCurrent.x - state.regionStart.x);
-        const h = Math.abs(state.regionCurrent.y - state.regionStart.y);
-        state.regionStart = null;
-        state.regionCurrent = null;
-        if (w < 5 || h < 5) {
-            state.plateRegion = null; // a click (no real drag) clears the region
-            notify("Plate area cleared.", "info");
-        } else {
-            const region = {
-                x: Math.round(x0 * sf),
-                y: Math.round(y0 * sf),
-                width: Math.round(w * sf),
-                height: Math.round(h * sf),
-            };
-            state.plateRegion = region;
-            notify("Plate area set — detection will search only inside it.", "success");
-            confineAnnotationsToRegion(region);
-        }
-        commitChange(); // region change is undoable; marks stale + re-fits crop
-        return;
-    }
-
     if (state.isDragging) {
-        const moved = wasDrag && (state.draggingSpot || state.draggingLine);
+        const moved = wasDrag && (state.draggingSpot || state.draggingLine || state.draggingLabel);
         // A detected spot the user moved is recorded as such in the CSV.
         if (wasDrag && state.draggingSpot && state.draggingSpot.auto) state.draggingSpot.moved = true;
         // Moving an estimated Min/Max puts it where the user sees the line.
+        // A tap only selects the label: a nudge below the drag threshold is undone.
+        if (!wasDrag && state.draggingLabel) state.draggingLabel.line.labelOffset = state.draggingLabel.start;
         if (wasDrag && state.draggingLine) delete state.draggingLine.estimated;
+        // With Add Spots armed, a press on a line that did not move is a click
+        // for a spot: the line stays where it was and the click goes through.
+        const lineTap = !wasDrag && state.draggingLine && state.addingSpots;
+        if (lineTap) {
+            if (isHorizontalLine(state.draggingLine)) state.draggingLine.y = state.lineStart;
+            else state.draggingLine.x = state.lineStart;
+        }
         state.isDragging = false;
         state.draggingSpot = null;
         state.draggingLine = null;
-        state.canvas.style.cursor = "default";
-        justDraggedGuard();
+        state.draggingLabel = null;
+        setCursor("");
+        if (!lineTap) justDraggedGuard();
+        if (lineTap) redrawCanvas();
         if (moved) commitChange(); // a moved spot/line is an undoable edit
     }
 
@@ -235,7 +226,9 @@ export function handlePointerUp(e) {
             Math.abs(downY - lastTap.y) < 12
         ) {
             lastTap = null;
-            if (deleteSpotAt(downX, downY)) {
+            if (editLabelAt(e)) {
+                justDraggedGuard();
+            } else if (deleteSpotAt(downX, downY)) {
                 // Suppress the tap's trailing `click` so drawSpot doesn't
                 // immediately re-add a spot at the just-cleared location.
                 justDraggedGuard();
@@ -249,23 +242,26 @@ export function handlePointerUp(e) {
 export function handlePointerCancel(e) {
     releaseCanvas(e);
     downActive = false;
-    if (state.draggingRegion) {
-        state.draggingRegion = false;
-        state.selectingRegion = false;
-        state.regionStart = null;
-        state.regionCurrent = null;
-        setActiveButton(null);
-    }
     if (state.isDragging) {
         state.isDragging = false;
         state.draggingSpot = null;
         state.draggingLine = null;
-        state.canvas.style.cursor = "default";
+        state.draggingLabel = null;
+        setCursor("");
     }
     redrawCanvas();
 }
 
+// Open the editor for the label under the pointer, if any.
+function editLabelAt(e) {
+    const hit = labelAt(e);
+    if (!hit) return false;
+    editLine(hit.box.line.id, e.pageX, e.pageY);
+    return true;
+}
+
 export function handleDoubleClick(e) {
+    if (editLabelAt(e)) return;
     const p = pointerCanvas(e);
     deleteSpotAt(p.x, p.y);
 }

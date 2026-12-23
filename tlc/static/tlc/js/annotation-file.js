@@ -1,23 +1,37 @@
 /*
  * The annotation file: everything needed to redo or check a result -- the
- * image's identity, rotation, Plate Area, Min/Max, markers with their labels
- * and types, and each spot with how it was placed -- as one versioned JSON.
+ * working image's identity, how it was optimised, the plate description,
+ * Min/Max, markers with their one label (and where it is moved to, or that it
+ * is hidden), how spots are drawn, and each
+ * spot with how it was placed (and, for a detected one, its box size) -- as one
+ * versioned JSON.
  *
  * One format, three uses:
  *  - Export: downloaded or uploaded to the ELN next to the CSV;
  *  - Open: loaded back onto the same image to check or continue a result;
  *  - Drafts: kept in the browser after every change (drafts.js).
  *
- * The image itself is not in the file; its SHA-256 ties the file to it.
+ * The image itself is not in the file; its SHA-256 (of the working image, the
+ * plate as optimised) ties the file to it, and `optimisation.originalSha256`
+ * ties it to the photo, from which the working image can be made again.
  *
- * Optional fields a version 1 file may lack (it then reads as before):
- * `mobilePhase` and `stationaryPhase` (free text) and `estimated` on a Min or
- * Max line that Suggest Lines guessed and nobody has moved yet.
+ * Optional fields (a file without them reads as before): `plate` {mobilePhase,
+ * stationaryPhase, visualisation} (free text; older files had the first two at
+ * the top level), `markers` {radius, circles, dots, numbers}, `optimisation` (what
+ * the optimisation step made of the photo), and `estimated` on a Min or Max
+ * line that Suggest Lines guessed and nobody has moved yet, a detected spot's
+ * box size `w`, `h` (working-image px), and a marker's
+ * `labelOffset` {dx, dy} (working-image px) and `labelHidden`. Older files gave
+ * a marker a `text` and a type (`kind`); they open with one label. Rotation and the
+ * Plate Area of earlier files are gone with the working image: a file made on a
+ * rotated photo cannot be opened, as its coordinates are in a frame that is no
+ * longer there.
  */
 
 "use strict";
 
 import { state } from "./state.js";
+import { labelOffset, lineLabel } from "./labels.js";
 
 export const FORMAT = "tlc-rf-annotations";
 export const VERSION = 1;
@@ -32,9 +46,12 @@ function spotSource(spot) {
 // Free text as one trimmed line, as the server cleans labels (clean_label).
 export const MAX_TEXT_CHARS = 100;
 
-export function cleanText(raw) {
-    return typeof raw === "string" ? raw.split(/\s+/).filter(Boolean).join(" ").slice(0, MAX_TEXT_CHARS) : "";
+export function cleanText(raw, max = MAX_TEXT_CHARS) {
+    return typeof raw === "string" ? raw.split(/\s+/).filter(Boolean).join(" ").slice(0, max) : "";
 }
+
+// Several visualisation methods fit on one line.
+export const MAX_VISUALISATION_CHARS = 250;
 
 function round(value) {
     return Math.round(value * 100) / 100; // 0.01 px is far below what matters
@@ -48,6 +65,15 @@ export async function sha256Hex(buffer) {
     return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// What the plate was run in, as sent to the server and written to the file.
+export function plateObject() {
+    return {
+        mobilePhase: state.mobilePhase,
+        stationaryPhase: state.stationaryPhase,
+        visualisation: state.visualisation,
+    };
+}
+
 // The current annotations, as the file's object.
 export function serialize() {
     const lines = state.lines.map((line) => {
@@ -55,14 +81,16 @@ export function serialize() {
         if (line.type === "vertical") out.x = round(line.x);
         else out.y = round(line.y);
         if (line.type === "horizontal" || line.type === "vertical") {
-            out.text = line.text || "";
-            out.kind = line.kind || "";
+            out.label = line.label || "";
+            const o = labelOffset(line);
+            if (o.dx || o.dy) out.labelOffset = { dx: round(o.dx), dy: round(o.dy) };
+            if (line.labelHidden) out.labelHidden = true;
         } else if (line.estimated) {
             out.estimated = true;
         }
         return out;
     });
-    const region = state.plateRegion;
+    const markers = state.markers;
     return {
         format: FORMAT,
         version: VERSION,
@@ -74,15 +102,17 @@ export function serialize() {
             width: state.image ? state.image.naturalWidth : null,
             height: state.image ? state.image.naturalHeight : null,
         },
-        mobilePhase: state.mobilePhase,
-        stationaryPhase: state.stationaryPhase,
-        rotation: state.rotation,
-        fineRotation: state.fineRotation,
-        plateRegion: region
-            ? { x: round(region.x), y: round(region.y), width: round(region.width), height: round(region.height) }
-            : null,
+        optimisation: state.optimisation || null,
+        plate: plateObject(),
+        markers: { radius: markers.radius, circles: markers.circles, dots: markers.dots, numbers: markers.numbers },
         lines,
-        spots: state.spots.map((s) => ({ x: round(s.x), y: round(s.y), source: spotSource(s) })),
+        spots: state.spots.map((s) => ({
+            x: round(s.x),
+            y: round(s.y),
+            source: spotSource(s),
+            // A detected spot's box: how near a label line must be depends on it.
+            ...(s.w > 0 && s.h > 0 ? { w: s.w, h: s.h } : {}),
+        })),
     };
 }
 
@@ -96,8 +126,10 @@ export function validate(data) {
     if (data.version !== VERSION) {
         return { error: "This annotation file is from a newer version of the app." };
     }
-    if (![0, 90, 180, 270].includes(data.rotation) || !finite(data.fineRotation) || Math.abs(data.fineRotation) > 45) {
-        return { error: "The annotation file has an invalid rotation." };
+    // Earlier versions kept the turn of the photo here; marks made on a turned
+    // photo no longer fit the (optimised) image.
+    if (data.rotation || data.fineRotation) {
+        return { error: "This annotation file was made on a rotated photo and cannot be opened in this version." };
     }
     if (!Array.isArray(data.lines) || !Array.isArray(data.spots)) {
         return { error: "The annotation file has no lines or spots." };
@@ -108,6 +140,13 @@ export function validate(data) {
         if (!line || !types.includes(line.type) || !finite(line[axis])) {
             return { error: "The annotation file has an invalid line." };
         }
+        const o = line.labelOffset;
+        if (
+            (o !== undefined && !(o && typeof o === "object" && finite(o.dx) && finite(o.dy))) ||
+            (line.labelHidden !== undefined && typeof line.labelHidden !== "boolean")
+        ) {
+            return { error: "The annotation file has an invalid label position." };
+        }
     }
     if (data.lines.filter((l) => l.type === "min").length > 1 || data.lines.filter((l) => l.type === "max").length > 1) {
         return { error: "The annotation file has more than one Min or Max line." };
@@ -116,17 +155,50 @@ export function validate(data) {
         if (!spot || !finite(spot.x) || !finite(spot.y) || !(spot.source in SOURCES)) {
             return { error: "The annotation file has an invalid spot." };
         }
+        if ([spot.w, spot.h].some((v) => v !== undefined && !(finite(v) && v > 0))) {
+            return { error: "The annotation file has an invalid spot." };
+        }
     }
-    for (const key of ["mobilePhase", "stationaryPhase"]) {
-        if (data[key] !== undefined && typeof data[key] !== "string") {
+    const plate = data.plate === undefined || data.plate === null ? data : data.plate;
+    if (typeof plate !== "object" || Array.isArray(plate)) {
+        return { error: "The annotation file has an invalid plate description." };
+    }
+    for (const key of ["mobilePhase", "stationaryPhase", "visualisation"]) {
+        if (plate[key] !== undefined && typeof plate[key] !== "string") {
             return { error: "The annotation file has an invalid plate description." };
         }
     }
-    const r = data.plateRegion;
-    if (r !== null && r !== undefined && !(finite(r.x) && finite(r.y) && finite(r.width) && finite(r.height))) {
-        return { error: "The annotation file has an invalid plate area." };
+    const m = data.markers;
+    if (
+        m !== undefined &&
+        m !== null &&
+        !(
+            typeof m === "object" &&
+            (m.radius === null || (finite(m.radius) && m.radius > 0)) &&
+            typeof m.circles === "boolean" &&
+            (m.dots === undefined || typeof m.dots === "boolean") &&
+            typeof m.numbers === "boolean"
+        )
+    ) {
+        return { error: "The annotation file has invalid marker settings." };
+    }
+    const o = data.optimisation;
+    if (o !== undefined && o !== null && (typeof o !== "object" || Array.isArray(o))) {
+        return { error: "The annotation file has invalid optimisation settings." };
     }
     return { data };
+}
+
+// Whether a file's record says enough to make its working image from the photo.
+export function canRemake(record) {
+    if (!record || typeof record.originalSha256 !== "string") return false;
+    if (record.skip === true) return true;
+    const c = record.corners;
+    return (
+        Array.isArray(c) &&
+        c.length === 4 &&
+        c.every((p) => Array.isArray(p) && p.length === 2 && p.every(finite))
+    );
 }
 
 // Whether a file belongs to the loaded image: "same", "different", or
@@ -140,33 +212,45 @@ export function imageMatch(data) {
 // Replace the current annotations with a validated file's. The caller redraws
 // and commits (so the change can be undone).
 export function applyAnnotations(data) {
-    state.rotation = data.rotation;
-    state.fineRotation = data.fineRotation;
     let id = Date.now();
     state.lines = data.lines.map((line) => {
-        const out = { id: id++, type: line.type, kind: "" };
+        const out = { id: id++, type: line.type };
         if (line.type === "vertical") out.x = line.x;
         else out.y = line.y;
         if (line.type === "min" || line.type === "max") {
-            out.text = line.type;
             out.estimated = line.estimated === true;
         } else {
-            out.text = typeof line.text === "string" ? line.text : "";
-            out.kind = typeof line.kind === "string" ? line.kind : "";
+            // One label; files that kept a text and a type read as before.
+            out.label = lineLabel(line);
+            if (line.labelOffset) out.labelOffset = labelOffset(line);
+            if (line.labelHidden === true) out.labelHidden = true;
         }
         return out;
     });
     state.spots = data.spots.map((spot) => {
         const [auto, moved] = SOURCES[spot.source];
-        return { id: id++, x: spot.x, y: spot.y, auto, moved };
+        const out = { id: id++, x: spot.x, y: spot.y, auto, moved };
+        if (spot.w && spot.h) Object.assign(out, { w: spot.w, h: spot.h });
+        return out;
     });
-    const r = data.plateRegion;
-    state.plateRegion = r ? { x: r.x, y: r.y, width: r.width, height: r.height } : null;
-    state.mobilePhase = cleanText(data.mobilePhase);
-    state.stationaryPhase = cleanText(data.stationaryPhase);
+    const plate = data.plate || data; // older files kept the phases at the top level
+    state.mobilePhase = cleanText(plate.mobilePhase);
+    state.stationaryPhase = cleanText(plate.stationaryPhase);
+    state.visualisation = cleanText(plate.visualisation, MAX_VISUALISATION_CHARS);
+    // A file without marker settings keeps the ones in use.
+    if (data.markers) {
+        state.markers = { radius: data.markers.radius ?? state.markers.radius, circles: data.markers.circles, dots: data.markers.dots !== false, numbers: data.markers.numbers };
+    }
+    // Same image, so the same optimisation: a file or draft that carries it
+    // says how the working image was made.
+    if (data.optimisation) state.optimisation = data.optimisation;
 }
 
 // The file's text, as exported (download, ELN, or inside "Download all").
 export function annotationsText() {
     return JSON.stringify(serialize(), null, 2) + "\n";
+}
+
+export function annotationsBlob() {
+    return new Blob([annotationsText()], { type: "application/json" });
 }

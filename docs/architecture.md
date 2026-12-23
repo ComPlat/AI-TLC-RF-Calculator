@@ -29,8 +29,8 @@ baseline must lie below the front (SI Eq. 4).
 - **Frontend:** vanilla JavaScript as native ES modules + CSS; no framework,
   no CDN, no bundler.
 
-Version 2 rebuilds the original ONNX tool (v1) on a new stack and UI; its
-workflow and detection logic are kept unchanged and checked plate by plate (§7).
+This release rebuilds the original ONNX tool (version 1) on a new stack and
+interface; its detection logic is kept unchanged and checked plate by plate (§7).
 
 ## 2. High-level flow
 
@@ -40,19 +40,22 @@ workflow and detection logic are kept unchanged and checked plate by plate (§7)
  local photo ─► POST /upload-image/ ─────────────────► header checks → MEDIA (random name)
  ELN (?url=) ─► GET  /fetch-image/  ─────────────────► SSRF-guarded fetch → MEDIA
                 GET  /serve-image/  ◄────────────────  confined to MEDIA_ROOT
- rotate / plate area / annotate on <canvas>
+ optimise the photo ─► POST /optimise-image/ ───────► working image (cut out, straightened) → MEDIA
+ annotate the working image on <canvas>
  Suggest Lines ► POST /detect-lines/ ────────────────► TLC-LineDet → Min/Max
  Suggest Spots ► POST /detect-spots/ (minY, maxY) ───► TLC-SpotDet in the band
- Calculate RF ─► POST /calculate_rf/ ────────────────► Rf, rows, image, CSV → MEDIA
+ any change ───► POST /calculate_rf/ (render:false) ─► Rf rows only: nothing drawn or written
+ export ───────► POST /calculate_rf/ (render:true) ──► Rf, rows, image, CSV → MEDIA
  Download all ─► POST /download-results/ ────────────► ZIP: CSV + image + annotations
  export ───────► download, or POST multipart to the ELN URL (cross-origin)
 ```
 
-Requests refer to the image by its stored name. If the upload failed, the
+After optimisation every request refers to the working image, by its stored
+name (the original photo is referred to only by `/optimise-image/`). If the upload failed, the
 browser falls back to sending the image inline as a data URL.
 
 Endpoints (`tlc/urls.py` → `tlc/views.py`): the page, `upload-image/`,
-`fetch-image/`, `serve-image/`, `detect-lines/`, `detect-spots/`,
+`fetch-image/`, `serve-image/`, `optimise-image/`, `detect-lines/`, `detect-spots/`,
 `calculate_rf/`, `download-results/`, `healthz`.
 
 ## 3. Key design choices (and why)
@@ -84,9 +87,9 @@ are wired through a `data-action` dispatch table (`main.js`), never inline.
 
 The subtle core of the frontend. Three spaces:
 
-- **Original-image px**, in the *rotated* frame: all annotation data
-  (`line.y`/`line.x`, `spot.x`/`spot.y`, `plateRegion`) and everything sent to
-  the server.
+- **Working-image px**: all annotation data (`line.y`/`line.x`,
+  `spot.x`/`spot.y`) and everything sent to the server. The working image is
+  the one `/optimise-image/` made, so these are never photo coordinates.
 - **Canvas bitmap px**: the backing store, fitted to ≤ 500 px tall;
   `window.scaleFactor = originalH / canvasH`.
 - **Canvas display (CSS) px**: the element's rendered size, which `max-width`
@@ -99,52 +102,96 @@ px.
 
 Canvas labels are sized by the saved image's rule (`plateFontPx`: the size
 `draw_annotations` uses, in image px, divided by `scaleFactor`, at least 11 px),
-so the preview and the saved image look alike; the text-size setting applies
-to the saved image only. The crop view shows the Plate Area plus 6 % of its
-size on each side (`cropRect`), clipped to the image.
+so the preview and the saved image look alike; the text-size setting scales
+both.
 
-### Rotation: a preset plus a fine-tune
+### Image Optimisation (`optimise.js`, `tlc/optimise.py`)
 
-Rf compares heights, so the baseline must be level. The rotation is a preset
-(0/90/180/270) plus a fine-tune of ±45° (`state.rotation`,
-`state.fineRotation`). The server applies the preset exactly (`cv2.rotate`) and
-the fine turn about the centre **at the same frame size** (`_fine_rotate`:
-`warpAffine`, corners falling outside, white where uncovered); the canvas draws
-the same turn (`drawImageRotated`). Keeping the size leaves the pixel cap, the
-memory estimate and every coordinate unchanged, and avoids a second rounding
-rule the two sides would have to share. Unit and e2e tests check that a dot
-lands at the same place on both sides. Rotation is allowed only before
-annotating, so the Rf axis never has to be re-derived.
+A loaded photo first opens the optimisation screen: four draggable corners
+(Pointer Events: mouse, touch, pen), quarter-turn buttons that change which
+corner is the top left, a perspective switch, a margin (0-15 %) and a live
+preview (a client-side approximation). Proceed or Skip posts to
+`POST /optimise-image/` with the photo reference (`imageSrc`, or the inline
+fallback), `imageName`, `skip`, `corners` (top left, top right, bottom right,
+bottom left, in photo px after EXIF orientation), `perspective` and `margin`.
+`skip` and `perspective` must be booleans, else 400. Corners are pulled into the
+photo (1 px of tolerance), must form a convex four-sided shape, and must cover
+at least 1 % of it.
+
+- **Perspective on:** a homography maps the corners to a rectangle as large as
+  the longer of each pair of opposite sides.
+- **Perspective off:** the image is rotated about the corners' centre until the
+  top edge is level, and cropped to the bounding box of the rotated corners
+  (the output canvas is computed from them, so nothing is clamped).
+- **Margin:** the corners move outward along the plate's own axes by
+  `margin` times its width and height; where that would leave the photo the
+  margin is reduced (bisection) and the applied value is returned. Uncovered
+  pixels are white. Warps are bilinear (OpenCV's warps do not implement
+  `INTER_AREA`).
+- **Skip:** the photo is stored unchanged as the working image.
+
+The response is `{imagePath, width, height, optimisation}`; `optimisation` is
+`{skip, corners, perspective, margin, originalSha256, originalName}`. On skip it
+records `skip: true`, the photo's four frame corners, `perspective: false` and
+`margin: 0`, whatever was requested. Otherwise the image is made from exactly
+the recorded values (corners to 0.01 px, applied margin to 0.0001). The working image is stored as a PNG under
+a random name; its SHA-256 (hashed in the browser) is the image identity for
+drafts and annotation files, and `originalSha256` ties it to the photo. The page
+fetches the working image once and shows it from a data URL (the CSP allows
+`data:` images, not `blob:`).
+"Back to image optimisation" (top band) returns to the screen with the last
+settings after an in-page warning; the annotations are cleared because they
+are coordinates on the working image.
 
 ### One funnel for edits: `commitChange()`
 
 Every completed edit goes through `canvas.commitChange()`: a history snapshot
-(undo/redo), stale-marking of a prior result, a repaint, and saving the
-browser draft. `addSpot` is a plain mutator; callers commit at the *gesture*
+(undo/redo), a request for new Rf values, a repaint, and saving the browser
+draft. `addSpot` is a plain mutator; callers commit at the *gesture*
 boundary, so a click or a detection batch is one undo step. Undo and redo share
-the same tail. Snapshots carry the rotation the marks were made in, and turning
-the image starts a new history, so marks never return in another frame.
+the same tail. A new image starts a new history, so marks never return on another image.
 
-### Stale-results guard
+### Automatic Rf, one image
 
-The table and annotated image are a snapshot of the last Calculate RF. A later
-edit (marks, Plate Area, mobile or stationary phase) shows a banner, dims the
-image and **disables export** until recalculation, so an outdated image is
-never saved or sent to the ELN. Text size and "full labels" change only the
-drawing: a change (debounced) redraws the image by calling `calculate_rf`
-again with the same annotations (`rerenderResults`), so the rows stay the
-same and the results never go stale; export waits for the new image. Every
-calculation and redraw is numbered and only the latest reply is shown; a
-redraw's reply is dropped if an edit made the results stale meanwhile.
+There is one image on the page: the working image with the lines, spots and
+markers drawn over it, and a results table. There is no Calculate RF button.
+After any change (a debounce of about 300 ms, so a drag or typing is one
+request) the page posts `/calculate_rf/` with `render: false`, which returns the
+rows only. Every request is numbered and only the latest reply is applied. With
+Min, Max or spots missing the table shows a hint ("Place Min and Max", "Add
+spots"). Exports (CSV, image, annotations, Download all, Send to ELN) first
+call `/calculate_rf/` with `render: true`, so a file always matches the marks
+on screen. Spots are numbered from the server's rows. The contrast slider is a
+CSS filter on the displayed image only; it is not stored or exported.
 
-### Plate Area: a detection region, not the Rf reference
+Spots found by Suggest Spots carry their detected box (`w`, `h`, working-image
+px) in the calculation request, so the server can judge how near a label line
+must be (see Results); manual spots send none.
 
-The Plate Area only confines detection (TLC-LineDet sees only the box;
-TLC-SpotDet's band is limited to its x-range). It never places Min/Max: the
-baseline sits above the plate's bottom edge and the front below its top. While
-it is set, lines and spots stay inside it: placement outside is refused, drags
-clamp, and redrawing the box drops spots outside it (snapping a spot would
-fabricate data).
+### Spot markers
+
+Each spot is a ring, a centre dot and its number; the ring, the dot and
+the number can each be switched off, and one radius (working-image px, default 3 % of the
+shorter side) applies to all. The same rules draw the screen (`markers.js`,
+`canvas.js`) and the exported image (`results.draw_annotations`): the dot is
+drawn when `markers.dots` is on; the ring collapses into the dot when its
+radius is below 3 dot radii or when it would reach another spot's centre, and a
+collapsed ring is drawn as its dot even if dots are off, so the spot stays
+visible (with the ring itself switched off, `dots` alone decides). Both sides measure in
+working-image px, with the export's dot radius (3 px per 1000 px of the shorter
+side, at least 2, halves rounded to even), so the same spots collapse on
+screen and in the file. The settings are sent with every calculation and stored
+in drafts and annotation files.
+
+### Plate description
+
+Mobile phase, stationary phase and visualisation are optional fields in the top
+band (`plate-fields.js`): fixed suggestions in a `<datalist>`, plus the user's
+recent entries in `localStorage`; visualisation is a set of checkboxes and free
+text joined with "; ". They are sent as `plate`, recorded in the CSV and kept in
+drafts and annotation files. **Send to ELN** uploads the CSV, the annotated
+image and the annotation file in sequence with one result message; if the plate
+description is empty it first shows an in-page reminder (Send anyway / Fill in).
 
 ### Detection (`tlc/detection.py`, `tlc/inference/`): version 1's logic
 
@@ -154,7 +201,10 @@ fabricate data).
   found, the other is estimated at 10%/90% of the height and flagged
   (`estimated`); the browser draws that line dashed, captioned "Min
   (estimate)" or "Max (estimate)", until the user moves it (the flag is kept
-  in undo, drafts and the annotation file). Confidence 0.05.
+  in undo, drafts and the annotation file). Confidence 0.05. `calculate_rf` accepts `estimated`
+  (boolean, else 400) on the Min and Max lines, and the CSV records it as
+  `# reference lines: Min (baseline) as set, Max (solvent front) estimated`
+  (`as set` or `estimated` for each).
 - **Spots (TLC-SpotDet, 1280 px input, NMS in the graph):** inference only on
   the strip between baseline and front, widened by `TLC_BAND_MARGIN` (12 px);
   candidates whose centre lies outside the band itself are dropped. The model
@@ -172,8 +222,8 @@ fabricate data).
   clicks.
 - Models load lazily per worker under a lock; each response names the model
   (file, SHA-256, export date) for traceability (SI 10.3).
-- Results are candidates the user reviews; nothing is calculated from them
-  until Calculate RF.
+- Results are candidates the user reviews; Rf values update as the user edits
+  them.
 
 `tools/legacy_equivalence.py` runs the detection endpoints of this checkout and
 of version 1 on a directory of photos and requires identical lines and spot
@@ -181,46 +231,80 @@ candidates (x, y, confidence) (§7).
 
 ### Results (`tlc/results.py`)
 
-- **Assignment** (SI Eq. 10/11): each retained spot takes the nearest lane
-  marker (V-line, |Δx|) and compound marker (H-line, |Δy|). Markers carry free
-  text and a type from a list (reviewer request). An unlabelled lane is blank;
-  a spot without a labelled compound marker is "Unknown".
+- **Assignment** (SI Eq. 10/11): each retained spot takes its lane from the
+  nearest V-line (|Δx|) and its compound from the nearest H-line (|Δy|), and
+  only if that line is close enough (`_labelling_line`): at most one typical
+  spot size from the spot's centre, and closer than half the gap to the nearest
+  other line of the same kind (lines at the same position count as one). The
+  typical size is the median detected box width (V-lines) or height (H-lines)
+  of the retained spots (spots may send `w`/`h`), else 4 % of the working
+  image's width or height. Otherwise the lane is blank and the compound
+  "Unknown". `render: false` takes the image size from the header, with the
+  sides swapped for an EXIF orientation that turns the image by a quarter.
+  Each marker has one label (free text; the popup suggests words such as
+  "starting material"). Requests from older files may still send `text` and
+  `kind`: the text is the label, the type only when there is no text.
 - **Order and numbers:** rows sorted by lane label (natural order, unlabelled
-  last), then Rf, then x; numbered 1..n. The number is drawn next to each spot,
-  so a crowded image stays readable; "full labels" adds Rf, compound and lane.
+  last), then Rf highest first, then x; numbered 1..n across lanes. The number
+  is drawn next to each spot; "full labels" adds Rf, compound and lane.
 - **Annotated image** (SI 8.2): drawn on the full-resolution image: Min
-  (yellow) and Max (magenta) on a dark outline, which tell the two apart and
-  show on white, dark and green fluorescent plates alike; H-lines (black),
-  V-lines (blue, captions staggered so neighbours do not overlap), spot rings
-  and labels, on white halos. The canvas uses the same colours. OpenCV 5
-  ignores `putText` thickness, so halos are a dilated glyph mask. Sizes scale
-  with the image; *text size* is a multiplier on top.
-- **CSV:** the table's columns in the table's order (`spot`, lane label and
-  type, compound label and type, `RF value`), then `spot source` (manual /
-  detected / detected, moved), the CHMO line and the "Details" sentence kept
-  from version 1, and a closing `Provenance:` block (app version, image
-  name and SHA-256, rotation, Plate Area, mobile and stationary phase, both
-  models' SHA-256, UTC time). Cells are guarded against spreadsheet formulas.
-  Chemotion stores the CSV as an attachment and parses nothing in it.
-- **Details sentence** (`details_sentence`): Chemotion's TLC free-text style,
-  `TLC (<mobile phase>); Rf (UV-Vis in nm, staining) = 0.53 (A)[h1], ...`,
-  with version 1's placeholder "solvents" when no mobile phase is given. The
-  response returns it as `details` for **Copy Rf summary**, so the browser
-  never rebuilds it.
+  (yellow) and Max (magenta) on a dark outline, H-lines (black), V-lines (blue,
+  labels staggered), on white halos; lines are 1 px per 1000 px of the
+  shorter side (at least 1). Each spot is a ring, a centre dot and its number
+  (`markers`: `radius` px, `circles`, `dots`, `numbers`). The ring radius is
+  `markers.radius`, else half the detected box, else 1.5 % of the shorter
+  side; below 3 dot radii, or when it would reach another spot's centre, only
+  the dot is drawn. OpenCV 5 ignores `putText` thickness, so halos are a
+  dilated glyph mask. *Text size* is a multiplier on top.
+- **CSV:** `#` metadata lines (measurement with the CHMO term, mobile and
+  stationary phase, visualisation, app version, original and working image
+  name and SHA-256, reference lines, optimisation, spot markers, both
+  models' file and SHA-256, UTC date), one header row (`spot`, `lane`,
+  `compound`, `Rf`, `source`, `x_px`, `y_px`;
+  Rf two decimals, px of the working image, one decimal), a row per spot, and
+  the Rf summary as a last `# Rf summary:` line. Cells are guarded against
+  spreadsheet formulas. pandas reads it with `comment="#"`. Chemotion stores
+  the CSV as an attachment and parses nothing in it.
+- **`render: false`:** `calculate_rf` answers `rf_values` and `details` only,
+  without decoding the image (its header is still checked) or writing files.
+  It also accepts `optimisation`, `plate` and `markers` (validated, recorded).
+- **Rf summary** (`details_sentence`): Chemotion's TLC free-text style,
+  `TLC (<mobile phase>); Rf (<visualisation>) = 0.53 (A)[h1], ...`, with the
+  placeholders "solvents" and "UV-Vis in nm, staining". The response returns it
+  as `details` for **Copy Rf summary**, so the browser never rebuilds it.
 - **Mobile and stationary phase:** optional free text, cleaned like marker
   labels (`clean_label`: one line, 100 characters).
 
 ### Annotation file and drafts (`annotation-file.js`, `drafts.js`)
 
 One versioned JSON (`tlc-rf-annotations`, version 1) holds everything needed to
-redo a result: image name and SHA-256, mobile and stationary phase, rotation,
-Plate Area, Min/Max (with `estimated` while a line is a guess), markers, spots
-with their source. The phases and `estimated` are optional, so a file without
-them still opens and the version stays 1. It is exported next to the CSV (download or ELN),
-opened back onto the same image (checked by SHA-256, refused for another),
-and kept in `localStorage` after every change as a draft keyed by the image
-hash. A draft is only ever *offered* (Restore / Discard), never restored by
-itself; Reset deletes it; the newest 20 are kept. The image is hashed in the
+redo a result: the working image's name and SHA-256, `optimisation` (how it was
+made from the photo), the plate description (`plate`: mobile phase, stationary
+phase, visualisation), `markers` (`radius`, `circles`, `dots`, `numbers`), Min/Max (with
+`estimated` while a line is a guess), the other marker lines and the spots with
+their source (a detected spot also its box size `w`, `h`). A marker line carries one `label`, and optionally `labelOffset`
+(`{dx, dy}`, working-image px, from the default place) and `labelHidden`; files
+written before this had `text` and `kind`, read as one label (the text, else
+the type). The plate description, markers, optimisation, label position and
+`estimated` and the spot boxes are optional, so an older file still opens and
+the version stays 1. It is exported next to the CSV (download or ELN).
+
+**Open annotations** (`annotations-io.js`) applies a file only to the working
+image it was made on, checked by SHA-256. If the loaded image is that working
+image it is used as it is. If it is the original photo
+(`optimisation.originalSha256`), `/optimise-image/` makes the working image
+again from the recorded corners, perspective and margin, without the screen;
+the server rounds corners and margin before using them, so the record makes
+the same image. Any other image is refused, naming the expected photo.
+
+The annotations are also kept in `localStorage` after every change as a draft
+keyed by the image hash. A draft is only ever *offered* (Restore / Discard), never restored by
+itself; Reset deletes it; the newest 20 are kept. A draft of an optimised
+image is also offered on the Image Optimisation screen when its photo
+(`optimisation.originalSha256`) is loaded: Restore makes the working image
+again as Open annotations does, then applies the draft; Discard deletes it and
+offers the next older one of that photo, if any. An ignored offer keeps the
+draft, as another crop is saved under another hash. The image is hashed in the
 browser (`crypto.subtle`); without it, drafts are off.
 
 ### Exports: one name, one ZIP
@@ -308,18 +392,22 @@ Loaded as `<script type="module" src="js/main.js">`. Leaf → entry:
 | --- | --- |
 | `state.js` | The single mutable `state` object + `elnUrl`. Imports nothing. |
 | `geometry.js` | Pure `clamp` / `pointInRegion`. |
-| `history.js` | Undo/redo snapshot stack + cursor; snapshots carry the rotation. |
+| `history.js` | Undo/redo snapshot stack + cursor; snapshots carry the marks, plate description and marker settings. |
 | `ui-kit.js` | Toasts, busy overlay, cookie helper. |
 | `theme.js` | Light/dark toggle (persisted). |
-| `ui.js` | Headings, source card, hint, layout, enable states, stale-results and export controller, plate description fields, highlight ring over the annotated image, `textScale()`. |
-| `canvas.js` | Draw/redraw (line colours, label size `plateFontPx`, estimated lines dashed), rotation (`drawImageRotated`, `setRotation`), `pointerCanvas`, crop view (`cropRect`), reset, `commitChange`, undo/redo. |
-| `annotations.js` | Line/spot tools, label popup (type list + text), edit, delete. |
-| `interaction.js` | Pointer drag, region box, double-click(-tap) delete, drag clamping. |
-| `results.js` | Image payload, detection and Rf requests, redraw for text size, results table, export names, downloads, Download all, Copy Rf summary, ELN upload. |
+| `ui.js` | Source card, hint, layout, enable states, export controls, `textScale()`. |
+| `markers.js` | Spot-marker rules shared with the exported image: default and range of the radius, the export's dot radius, which rings collapse. |
+| `plate-fields.js` | Plate description fields: suggestion lists, recent entries, visualisation join/split. |
+| `optimise.js` | The Image Optimisation screen: corner handles, preview, proceed/skip, back. |
+| `canvas.js` | Draw/redraw (lines out into a margin, markers, label size `plateFontPx`, estimated lines dashed), contrast, `pointerCanvas`, reset, `commitChange`, undo/redo. |
+| `annotations.js` | Line/spot tools, label popup (one input with a suggestion list, and a show switch), edit, delete, hide/show label. |
+| `labels.js` | One label per line: suggestions, reading older text + type, label offset, default row of V-line labels. |
+| `interaction.js` | Pointer drag (spots, lines, label text), double-click(-tap) delete spot or edit label, drag clamping. |
+| `results.js` | Image payload, detection requests, automatic Rf requests, results table, export names, downloads, Download all, Copy Rf summary, Send to ELN. |
 | `annotation-file.js` | The annotation JSON: serialise, validate, apply; image SHA-256. |
 | `drafts.js` | Drafts in `localStorage`, keyed by image hash. |
 | `annotations-io.js` | Image identity, draft banner, open/export annotation files. |
-| `sources.js` | ELN/local source, upload once, ELN fetch. |
+| `sources.js` | ELN/local source, upload once, ELN fetch, start of an image session on the working image. |
 | `main.js` | `data-action` dispatch table, inputs, keyboard shortcuts, init. |
 
 `state.canvas`/`ctx` are assigned in `init()`, never captured at import. Import
@@ -333,9 +421,10 @@ function declaration. Shared mutable state lives on `state`.
 | `config/settings.py` | Env-driven settings, CSP config, derivations, the `SECRET_KEY` rule. |
 | `config/env.py` | `env_bool/int/list`, `csrf_origins_from_hosts`, `host_of`, `signs_data`. |
 | `config/middleware.py` | `ContentSecurityPolicyMiddleware`. |
-| `tlc/views.py` | Endpoints; image checks, decoding, rotation; Rf (`rf_from_positions`); the results ZIP (`download_results`); security helpers. |
+| `tlc/views.py` | Endpoints; image checks, decoding; Rf (`rf_from_positions`); the results ZIP (`download_results`); security helpers. |
 | `tlc/detection.py` | Spot and line detection (version 1's band and assignment logic). |
 | `tlc/inference/` | Lazy, locked ONNX sessions (`spot.py`, `line.py` wrappers); model identity. |
+| `tlc/optimise.py` | Corner validation, margin, perspective or rotate-and-crop for `/optimise-image/`. |
 | `tlc/results.py` | Rows, numbering, annotated image, CSV + provenance, Details sentence. |
 | `tlc/admission.py` | Admits image jobs by free memory. |
 | `tlc/imagecache.py` | Recently decoded images per worker. |
@@ -345,18 +434,18 @@ function declaration. Shared mutable state lives on `state`.
 
 ## 6. Testing
 
-- **Unit** (`tlc/tests.py`, 179): Rf equations and validation, detection and
+- **Unit** (`tlc/tests.py`, 209): Rf equations and validation, detection and
   line assignment (model calls stubbed where needed), model loading, results
   rows, CSV and provenance (with mobile and stationary phase), the annotated
-  image, the results ZIP, rotation maths, image checks and EXIF, upload/fetch,
+  image, the results ZIP, image checks and EXIF, upload/fetch,
   admission and cache, media pruning, security helpers, settings derivation,
   `SECRET_KEY`.
-- **E2E** (`e2e/test_regression.py`, Playwright + Chromium, 84): drives the
-  real UI: the Rf flow, detection, estimated lines, labels and types,
-  numbering, CSV, export names, Download all, Copy Rf summary, ELN upload,
-  rotation (canvas vs server), annotation files and drafts, plate
-  description, touch, phone width, stale results and the text-size redraw,
-  undo/redo. `conftest.py` fails a test on
+- **E2E** (`e2e/test_regression.py`, Playwright + Chromium, 85): drives the
+  real UI: the Rf flow, detection, estimated lines, labels (one per line, moved, hidden),
+  numbering, CSV, export names, Download all, Copy Rf summary, Send to ELN,
+  annotation files and drafts, plate description, markers, contrast, touch,
+  phone width, automatic Rf, undo/redo. `e2e/test_optimise.py` drives the
+  Image Optimisation screen. `conftest.py` fails a test on
   any uncaught page error.
 - **JS units without npm** (`e2e/test_js_units.py`, 7): the page `import()`s
   modules and asserts on pure exports.
@@ -371,7 +460,7 @@ Lint and types: `uv run ruff check .`, `uv run ruff format --check .`,
 (`harden-for-deployment`: its detection code with lazy loading and a lockfile)
 in a temporary worktree, runs the line and spot detection endpoints of both apps on
 every photo through Django's test client, and requires identical line
-positions and spot candidates (x, y, confidence; the box size that version 2
+positions and spot candidates (x, y, confidence; the box size that this release
 adds is not compared). Photos with an EXIF orientation are written upright
 first, since version 1 ignored EXIF for local uploads. It is not part of CI because the plate photos are private and never
 committed. Last run 2026-11-16: **223 plates, 4,941 spot candidates, all
